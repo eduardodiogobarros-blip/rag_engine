@@ -18,7 +18,7 @@ sudo apt update && sudo apt install -y python3-pip python3-venv git
 
 ### 2. Clone Repository & Activate Virtual Environment
 ```bash
-git clone https://github.com/eduardodiogobarros-blip
+git clone https://github.com/eduardodiogobarros-blip/rag_engine
 cd rag_engine
 python3 -m venv .venv
 source .venv/bin/activate
