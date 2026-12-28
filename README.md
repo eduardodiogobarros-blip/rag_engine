@@ -2,6 +2,8 @@
 
 ![RAG Engine Demo](demo.gif)
 
+> **Performance Note:** Response generation speed depends on your local hardware (CPU vs. GPU) and chosen Ollama model size. On CPU-only laptops, local inference may take 15–60 seconds per query (the demo GIF above trims the processing wait time).
+
 A code-aware **FastAPI Retrieval-Augmented Generation (RAG)** service engineered for rapid prototyping over multi-module Python codebases (such as `motosim_bench`) and technical PDFs — built for **100% offline, local-only execution** using open-source LLMs via **Ollama**.
 
 ## Key Capabilities
