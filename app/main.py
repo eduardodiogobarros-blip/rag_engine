@@ -2,6 +2,7 @@ import io
 import os
 import re
 from typing import Dict, List
+import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -11,8 +12,8 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 app = FastAPI(
     title="Universal Code & Document RAG Engine",
-    description="Code-aware FastAPI RAG service for multi-module Python codebases and technical documentation.",
-    version="1.2.0",
+    description="100% offline, code-aware FastAPI RAG service for multi-module Python codebases and technical documentation.",
+    version="1.3.0",
 )
 
 VECTOR_STORE: List[Dict[str, str]] = []
@@ -20,7 +21,7 @@ VECTOR_STORE: List[Dict[str, str]] = []
 
 class QueryRequest(BaseModel):
     question: str
-    top_k: int = 6
+    top_k: int = 4
 
 
 class QueryResponse(BaseModel):
@@ -80,7 +81,7 @@ UI_HTML = """<!DOCTYPE html>
     <div style="display:flex; justify-content:space-between; align-items:center;">
       <div>
         <h2>Code & Document RAG Assistant</h2>
-        <p class="sub">Ask cross-module engineering or documentation questions</p>
+        <p class="sub">100% Offline Local LLM Inference &bull; Cross-Module Q&amp;A</p>
       </div>
       <a href="/docs" style="color:#38bdf8; font-size:0.85rem; text-decoration:none;">API Docs (/docs) &rarr;</a>
     </div>
@@ -137,14 +138,17 @@ UI_HTML = """<!DOCTYPE html>
 
       chat.innerHTML += `<div class="msg user">${q.replace(/</g, '&lt;')}</div>`;
       input.value = '';
+      const loadingId = 'msg-' + Date.now();
+      chat.innerHTML += `<div class="msg bot" id="${loadingId}"><em>Thinking with local LLM...</em></div>`;
       chat.scrollTop = chat.scrollHeight;
 
       const res = await fetch('/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, top_k: 6 })
+        body: JSON.stringify({ question: q, top_k: 4 })
       });
       const data = await res.json();
+      document.getElementById(loadingId)?.remove();
       if (!res.ok) {
         chat.innerHTML += `<div class="msg bot">Error: ${data.detail}</div>`;
       } else {
@@ -161,6 +165,8 @@ UI_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
 def chunk_python_code(text: str, source: str, max_chunk_size: int = 1400) -> List[Dict[str, str]]:
     """Split Python modules along top-level class/def boundaries to preserve complete control functions."""
     blocks = re.split(r"(?=\n(?:def |class |async def ))", text.strip())
@@ -204,19 +210,19 @@ def extract_text(filename: str, content: bytes) -> str:
     raise HTTPException(status_code=400, detail=f"Unsupported file type: {filename}")
 
 
-def retrieve_chunks(question: str, top_k: int = 6) -> List[Dict[str, str]]:
+def retrieve_chunks(question: str, top_k: int = 4) -> List[Dict[str, str]]:
     if not VECTOR_STORE:
         return []
     corpus = [f"{item['source']}\n{item['text']}" for item in VECTOR_STORE]
     vectorizer = TfidfVectorizer(stop_words="english")
     try:
         tfidf_matrix = vectorizer.fit_transform(corpus + [question])
+        similarities = cosine_similarity(tfidf_matrix[-1], tfidf_matrix[:-1]).flatten()
+        ranked_indices = similarities.argsort()[::-1][:top_k]
+        matches = [VECTOR_STORE[i] for i in ranked_indices if similarities[i] > 0]
+        return matches if matches else VECTOR_STORE[:top_k]
     except ValueError:
         return VECTOR_STORE[:top_k]
-
-    similarities = cosine_similarity(tfidf_matrix[-1], tfidf_matrix[:-1]).flatten()
-    ranked_indices = similarities.argsort()[::-1][:top_k]
-    return [VECTOR_STORE[i] for i in ranked_indices if similarities[i] > 0]
 
 
 def generate_answer(question: str, context_chunks: List[Dict[str, str]]) -> str:
@@ -225,33 +231,41 @@ def generate_answer(question: str, context_chunks: List[Dict[str, str]]) -> str:
 
     indexed_files = sorted({item["source"] for item in VECTOR_STORE})
     formatted_context = "\n\n".join(
-        f"[Source: {c['source']}]\n{c['text']}" for c in context_chunks
+        f"[Source: {c['source']}]\n{c['text'][:1200]}" for c in context_chunks
     )
 
-    api_key = os.getenv("MISTRAL_API_KEY")
-    if not api_key:
+    system_prompt = (
+        "You are a concise engineering AI assistant. Indexed files: "
+        + ", ".join(indexed_files)
+        + ". Answer using ONLY exact formulas, parameters, and logic found in the code below. "
+        "Do NOT guess or repeat the user question. Cite [Source: filename]."
+    )
+
+    ollama_url = "http://" + "127.0.0.1:11434/api/chat"
+    ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:1.5b")
+    try:
+        res = httpx.post(
+            ollama_url,
+            json={
+                "model": ollama_model,
+                "stream": False,
+                "options": {"num_predict": 200, "num_ctx": 3072, "temperature": 0.1},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Context:\n{formatted_context}\n\nQuestion: {question}"},
+                ],
+            },
+            timeout=180.0,
+        )
+        if res.status_code == 200:
+            return res.json()["message"]["content"]
+    except Exception as exc:
         return (
-            "MISTRAL_API_KEY not configured (running in retrieval-only mode). "
-            f"Retrieved {len(context_chunks)} relevant code/doc blocks across: {', '.join({c['source'] for c in context_chunks})}."
+            f"Local Ollama service unavailable ({type(exc).__name__}). "
+            f"Retrieved {len(context_chunks)} blocks across: {', '.join(sorted({c['source'] for c in context_chunks}))}."
         )
 
-    from mistralai import Mistral
-
-    client = Mistral(api_key=api_key)
-    system_prompt = (
-        "You are a senior systems and AI engineering assistant. You are analyzing a multi-module codebase "
-        f"containing these indexed files: {', '.join(indexed_files)}. "
-        "Synthesize how functions and modules interact across files using ONLY the provided context excerpts. "
-        "Cite the exact [Source: filename] for every technical claim. If information is missing, state it clearly."
-    )
-    response = client.chat.complete(
-        model="mistral-small-latest",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Context:\n{formatted_context}\n\nQuestion: {question}"},
-        ],
-    )
-    return response.choices[0].message.content
+    return "Local Ollama returned an unexpected status."
 
 
 @app.get("/", response_class=HTMLResponse)
