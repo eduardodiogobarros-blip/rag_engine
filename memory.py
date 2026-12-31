@@ -61,3 +61,33 @@ class SharedMemoryManager:
     def clear(self, session_id: str):
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM shared_memory WHERE session_id = ?", (session_id,))
+
+    def list_sessions(self) -> List[Dict[str, str]]:
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT session_id,
+                          MIN(CASE WHEN role = 'user' THEN content END) AS title,
+                          MAX(timestamp) AS last_ts
+                   FROM shared_memory
+                   GROUP BY session_id
+                   ORDER BY last_ts DESC"""
+            ).fetchall()
+        return [
+            {"session_id": r[0], "title": (r[1] or r[0])[:45]}
+            for r in rows
+        ]
+
+    def get_last_turn(self, session_id: str) -> List[Dict[str, str]]:
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT role, content, provider, model_name
+                   FROM shared_memory
+                   WHERE session_id = ?
+                   ORDER BY id DESC LIMIT 2""",
+                (session_id,),
+            ).fetchall()
+        result = []
+        for role, content, provider, model_name in reversed(rows):
+            formatted = f"[{provider}:{model_name}] {content}" if role == "assistant" else content
+            result.append({"role": role, "content": formatted})
+        return result
